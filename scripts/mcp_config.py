@@ -109,7 +109,7 @@ def main() -> int:
         if is_ours(current):
             print(f"  ok    MCP server {NAME} is configured")
             return 0
-        print(f"  note  MCP server {NAME} is not configured (install.sh --mcp adds it)")
+        print(f"  note  MCP server {NAME} is not configured (optional; install.sh --mcp adds it)")
         return 1
 
     if args.action == "add":

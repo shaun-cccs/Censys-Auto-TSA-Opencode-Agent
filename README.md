@@ -50,9 +50,9 @@ missing - offers to set them up:
 3. Only after you say yes, it backs up your shell profile (`~/.bashrc`,
    `~/.zshrc` or `~/.profile`) and writes the two `export` lines in a marked
    block that a re-run replaces. The file is set to mode 600.
-4. It adds the Censys Platform MCP server to your global `opencode.json`
-   (see below), and offers to restart the OpenCode background service so its
-   agents see the new variables. That restart interrupts running sessions, so
+4. With `--mcp` only, it adds the optional Censys Platform MCP server to your
+   global `opencode.json` (see below). It then offers to restart the OpenCode
+   background service so its agents see the new variables. That restart interrupts running sessions, so
    the default answer is no.
 5. Finally it offers to open a new shell in place of the script, with the
    credentials already loaded. (A script cannot change the shell that started
@@ -100,11 +100,11 @@ updates the agents, prompts, references and plugin in one step:
 <the checkout>/.venv                                created by uv from the lockfile
 ```
 
-Two writes outside those links, both only with your consent or once the
-credentials check out:
+Two writes outside those links, both only with your consent:
 
 - your shell profile, for the two credentials (`--credentials` flow above);
-- your global `opencode.json`, for the `censys-platform` MCP server. A dated
+- your global `opencode.json`, for the optional `censys-platform` MCP server,
+  only when you pass `--mcp`. A dated
   backup is made first. The entry holds `{env:CENSYS_PERSONAL_ACCESS_TOKEN}`
   and `{env:CENSYS_ORG_ID}` placeholders, never the values. A
   `opencode.jsonc` with comments is never rewritten; the script prints the
@@ -130,10 +130,10 @@ opencode is not on PATH. On OpenCode 2 it reloads opencode instead of asking
 you to restart it, and `tsa run` uses `opencode run --standalone`, because only a
 private server inherits `TSA_CAPABILITIES` from the environment.
 
-### The Censys MCP server
+### The Censys MCP server (optional)
 
-Added once your credentials check out, so you can ask Censys questions in any
-ordinary opencode chat. **TSA runs are kept off it**: its calls spend credits
+Off by default; the kit does not need it. Add it with `./install.sh --mcp` if
+you want to ask Censys questions in ordinary opencode chats. **TSA runs are kept off it**: its calls spend credits
 the run's budget cannot count, so the capability plugin refuses them in every
 TSA session and the agents use `tsa` instead. Your other sessions are not
 affected.
@@ -145,7 +145,8 @@ affected.
 | `--dry-run` | print what would happen, change nothing |
 | `--doctor` | check an existing install (same as `tsa doctor`) |
 | `--credentials` | prompt for, verify and save the two Censys credentials |
-| `--mcp` / `--no-mcp` | always / never add the MCP server (default: once credentials check out) |
+| `--mcp` | also add the optional MCP server (off by default) |
+| `--no-mcp` | with `--uninstall`: keep the MCP server entry |
 | `--no-prompt` | never ask anything (scripts, CI) |
 | `--opencode 1\|2\|both` | override the detected opencode version |
 | `--copy` | copy instead of symlinking (re-run after `git pull`) |

@@ -77,8 +77,9 @@ DRY_RUN=no
 USE_COPY=no
 FORCE=no
 OPENCODE_MAJOR=${CENSYS_TSA_OPENCODE:-auto}
-#  auto = add the Censys MCP server once the credentials are verified.
-WITH_MCP=auto
+#  The Censys MCP server is optional: added only with --mcp.
+#  unset = not added; --uninstall still removes our own entry.
+WITH_MCP=unset
 NO_PROMPT=no
 CREDS_SAVED=no
 
@@ -93,10 +94,9 @@ install.sh - install the Censys TSA kit into opencode's global config
   ./install.sh --dry-run       print what would happen
   ./install.sh --credentials   prompt for the two Censys credentials, check them
                                against Censys, and save them to your shell profile
-  ./install.sh --mcp           add the Censys Platform MCP server even if the
-                               credentials are not set yet (with --uninstall: remove it)
-  ./install.sh --no-mcp        never add the MCP server
-                               (default: added once the credentials check out)
+  ./install.sh --mcp           also add the optional Censys Platform MCP server
+                               (not needed by the kit; off by default)
+  ./install.sh --no-mcp        with --uninstall: keep the MCP server entry
 
 Options:
   --name CMD          install the command as CMD instead of `tsa`
@@ -487,7 +487,7 @@ setup_credentials() {
                 save_credentials "$_tok" "$_org"
                 export CENSYS_PERSONAL_ACCESS_TOKEN="$_tok" CENSYS_ORG_ID="$_org"
                 _tok= _org=
-                if [ "$WITH_MCP" != no ]; then
+                if [ "$WITH_MCP" = yes ]; then
                     printf '\n'
                     mcp_config add
                 fi
@@ -779,14 +779,6 @@ EOF
     if [ "$WITH_MCP" = yes ]; then
         printf '\ncensys mcp server\n'
         mcp_config add
-    elif [ "$WITH_MCP" = auto ] && [ "$DRY_RUN" = no ] &&
-        [ -n "${CENSYS_PERSONAL_ACCESS_TOKEN:-}" ] && [ -n "${CENSYS_ORG_ID:-}" ]; then
-        printf '\ncensys mcp server\n'
-        if verify_credentials "$CENSYS_PERSONAL_ACCESS_TOKEN" "$CENSYS_ORG_ID"; then
-            mcp_config add
-        else
-            warn "MCP server not added until the credentials work"
-        fi
     fi
 
     # The plugin's bare import resolves from its REAL path. If that is outside
