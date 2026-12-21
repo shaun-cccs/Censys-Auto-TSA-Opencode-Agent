@@ -256,7 +256,6 @@ def run_agent(prompt: str, agent: str = "build", caps: Optional[str] = None,
         [
             "opencode", "run",
             "--agent", agent,
-            "--dir", str(ROOT),
             "--auto",
             prompt,
         ],

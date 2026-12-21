@@ -5,7 +5,7 @@ Runs the `censys-tsa-auto` opencode agent against a target and emits the
 resulting report spec as JSON on stdout.
 
 Everything is relative to the CURRENT DIRECTORY, not to the kit: the agent runs
-with `--dir $PWD`, and the durable output contract is
+in $PWD (subprocess cwd), and the durable output contract is
 ``./reports/<slug>.spec.json`` - the same schema `tsa report --template` defines.
 We deliberately do not parse ``opencode run --format json`` event output, which
 is a raw event stream and not a result object.
@@ -332,7 +332,6 @@ def main() -> int:
     cmd = [
         "opencode", "run",
         "--agent", agent,
-        "--dir", str(WORKDIR),
         "--format", "json",
         "--title", f"TSA {slug}",
     ]
