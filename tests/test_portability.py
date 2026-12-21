@@ -180,17 +180,15 @@ class PluginScope(unittest.TestCase):
         """The gate must run before any capability check, or the plugin polices
         every unrelated project on the machine."""
         hook = re.search(
-            r'"tool\.execute\.before": async \(input, output\) => \{(.*?)\n      if \(input\.tool === "webfetch"',
+            r'ctx\.tool\.hook\("execute\.before", async \(event: any\) => \{(.*?)\n      if \(event\.tool === "webfetch"',
             self.source, re.S,
         )
         self.assertIsNotNone(hook, "the enforcement hook changed shape")
-        self.assertIn("governed(input.sessionID)", hook.group(1))
+        self.assertIn("governed(sessionID)", hook.group(1))
 
-    def test_agent_is_learned_from_the_chat_hooks(self):
-        """`tool.execute.before` is not told the agent; these hooks are."""
-        self.assertIn('"chat.message"', self.source)
-        self.assertIn('"chat.params"', self.source)
-        self.assertIn("recordAgent", self.source)
+    def test_agent_is_learned_from_the_session_record(self):
+        """The agent comes from the session record walked to the root."""
+        self.assertIn("recordAgent(cur, info?.agent)", self.source)
 
     def test_state_is_shared_across_plugin_instances(self):
         """This file loads twice for anyone who clones the kit AND installs it:
@@ -528,17 +526,12 @@ class Installer(unittest.TestCase):
             self.assertIn("CENSYS_PERSONAL_ACCESS_TOKEN", proc.stdout)
             self.assertNotEqual(proc.returncode, 0, "missing credentials must fail")
 
-    def test_doctor_checks_the_plugin_can_resolve_its_import(self):
-        """A plugin that cannot resolve @opencode-ai/plugin loads as nothing,
-        silently, and then enforces nothing at all.
-
-        The check must start from the plugin's *real* path. Resolution does, and
-        a check that walked up from the symlink's own directory in the config
-        tree would pass in precisely the case it exists to catch.
-        """
+    def test_doctor_checks_the_plugin_actually_loaded(self):
+        """A plugin opencode rejects loads as nothing and enforces nothing; the
+        server log is the only record, so doctor must read it."""
         source = INSTALL_SH.read_text()
-        self.assertIn("plugin_import_resolves", source)
-        self.assertIn('real_path_of "$1"', source)
+        self.assertIn("plugin_load_failed", source)
+        self.assertIn("failed to load plugin", source)
 
     def test_uninstall_leaves_another_installs_bridge_alone(self):
         """The bridge symlink lives in the kit, but belongs to one config dir.

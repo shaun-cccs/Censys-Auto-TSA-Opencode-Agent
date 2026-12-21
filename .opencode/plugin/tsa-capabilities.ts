@@ -29,23 +29,12 @@
  * the user opens - which is precisely what an earlier version of this file did
  * once it was installed into ~/.config/opencode.
  *
- * `tool.execute.before` is not told which agent it is running under (its input
- * is `{ tool, sessionID, callID }` and nothing else). `chat.message` and
- * `chat.params` are, so we learn the agent there and remember it per session.
- * Measured ordering, opencode 1.18.14 - the agent is always known before the
- * first tool call, in parent and child sessions alike:
- *
- *     chat.message  sessionID=ses_A agent=build
- *     chat.params   sessionID=ses_A agent=title      <- internal, ignored
- *     chat.params   sessionID=ses_A agent=build
- *     tool.before   tool=task      sessionID=ses_A
- *     chat.message  sessionID=ses_B agent=explore    <- child session
- *     chat.params   sessionID=ses_B agent=explore
- *     tool.before   tool=bash      sessionID=ses_B
- *
- * Note the `title` agent shares the parent's session ID: opencode's internal
- * agents run in-session, so the agent of a session is a SET, not a single value,
- * and internal names must be filtered out.
+ * The `tool` `execute.before` hook is not reliably told which agent it is
+ * running under, so the agent is read from the session record
+ * (`ctx.session.get` returns `agent` and `parentID`) while walking to the root,
+ * and from the tool context when `tsa_capabilities` itself runs. The agent of a
+ * session is kept as a SET, and opencode's internal agents (title, summary,
+ * compaction) are filtered out.
  *
  * A session is governed only if its own agent is one of TSA_AGENTS, or - when
  * the agent is somehow unknown - if its root session is a TSA session or has
@@ -81,24 +70,16 @@
  * Do not assume a `versionBreakdown: false` guarantees no version aggregation
  * happened - verify it in the report.
  *
- * REPRODUCIBILITY NOTE
- * --------------------
- * This file imports `@opencode-ai/plugin`. opencode installs that package into
- * its config directory, but module resolution starts from this file's REAL
- * path, not from the symlink that `install.sh` puts in
- * ~/.config/opencode/plugin/. If the kit lives outside the config directory,
- * install.sh bridges the gap with a `node_modules` symlink at the kit root; see
- * the comment block in install.sh. When resolution fails opencode loads this
- * plugin as nothing, silently, and NOTHING IS ENFORCED - which is why
- * `tsa doctor` checks the resolution chain explicitly.
- *
- * For contributors working inside this repo, the same import is satisfied by
- * `.opencode/package.json`. opencode auto-generates `.opencode/.gitignore`
- * which ignores that file, so it must be force-added:
- *     git add -f .opencode/package.json
+ * OPENCODE V2 PLUGIN API
+ * ----------------------
+ * opencode 2.x only loads a default export made with `Plugin.define({ id,
+ * setup })` from `@opencode/plugin`, which the runtime provides. The V1 shape
+ * (a named export returning a hooks object) is rejected with "Plugin must
+ * export a default definition", and the plugin then loads as NOTHING, so
+ * nothing is enforced. `tsa doctor` checks opencode's log for that failure.
  */
 
-import { type Plugin, tool } from "@opencode-ai/plugin"
+import { Plugin } from "@opencode/plugin"
 
 type DeepDive = "always" | "never" | "after"
 type RateLimit = "none" | "fast" | "standard"
@@ -286,210 +267,216 @@ function sharedState(): SharedState {
   return holder[STATE_KEY] as SharedState
 }
 
-export const TsaCapabilities: Plugin = async ({ client }) => {
-  const { byRoot, rootMemo, agentsBySession } = sharedState()
-  const envCaps = fromEnv()
+const ACTIONS = ["set", "get"]
+const DEEP_DIVES = ["always", "never", "after"]
+const RATE_LIMITS = ["none", "fast", "standard"]
 
-  function recordAgent(sessionID?: string, agent?: string) {
-    if (!sessionID || !agent || INTERNAL_AGENTS.has(agent)) return
-    let seen = agentsBySession.get(sessionID)
-    if (!seen) {
-      seen = new Set()
-      agentsBySession.set(sessionID, seen)
-    }
-    seen.add(agent)
-  }
+type CapsArgs = {
+  action: "set" | "get"
+  webfetch?: boolean
+  websearch?: boolean
+  endpointValidation?: boolean
+  deepDive?: DeepDive
+  rateLimit?: RateLimit
+  versionBreakdown?: boolean
+  writeReports?: boolean
+  printSpec?: boolean
+  callBudget?: number
+}
 
-  function isTsaSession(sessionID: string): boolean {
-    const seen = agentsBySession.get(sessionID)
-    if (!seen) return false
-    for (const agent of seen) if (TSA_AGENTS.has(agent)) return true
-    return false
-  }
+export default Plugin.define({
+  id: "tsa-capabilities",
+  async setup(ctx: any) {
+    const { byRoot, rootMemo, agentsBySession } = sharedState()
+    const envCaps = fromEnv()
 
-  async function rootOf(sessionID: string): Promise<string> {
-    const hit = rootMemo.get(sessionID)
-    if (hit) return hit
-    let cur = sessionID
-    for (let i = 0; i < 12; i++) {
-      try {
-        const res: any = await client.session.get({ path: { id: cur } })
-        const parent = (res?.data ?? res)?.parentID
-        if (!parent) break
-        cur = parent
-      } catch {
-        break // unresolvable: treat the current id as the root
+    function recordAgent(sessionID?: string, agent?: string) {
+      if (!sessionID || !agent || INTERNAL_AGENTS.has(agent)) return
+      let seen = agentsBySession.get(sessionID)
+      if (!seen) {
+        seen = new Set()
+        agentsBySession.set(sessionID, seen)
       }
+      seen.add(agent)
     }
-    rootMemo.set(sessionID, cur)
-    return cur
-  }
 
-  async function capsFor(sessionID: string): Promise<{ root: string; caps: Caps }> {
-    const root = await rootOf(sessionID)
-    let caps = byRoot.get(root)
-    if (!caps) {
-      caps = { ...(envCaps ?? DEFAULTS) }
-      byRoot.set(root, caps)
+    function isTsaSession(sessionID: string): boolean {
+      const seen = agentsBySession.get(sessionID)
+      if (!seen) return false
+      for (const agent of seen) if (TSA_AGENTS.has(agent)) return true
+      return false
     }
-    return { root, caps }
-  }
 
-  /**
-   * Should this plugin police this session at all?
-   *
-   * Three ways to say yes, in order of cost:
-   *
-   *  1. the session's own agent is a TSA agent - decisive, no I/O. A TSA
-   *     subagent always runs in its own session under its own name.
-   *  2. its root session is a TSA session - the case where a TSA orchestrator
-   *     delegates to something whose name we do not recognise.
-   *  3. capabilities were explicitly registered for its root. Only a TSA
-   *     agent's step -1 does that, and doing it deliberately from anywhere else
-   *     is an opt-in.
-   *
-   * Otherwise: no. Every unrelated session on the machine ends here, which is
-   * the whole point - this plugin is installed globally and fail-closed, so an
-   * unscoped version would block `webfetch` in every project the user opens.
-   */
-  async function governed(sessionID: string): Promise<boolean> {
-    if (isTsaSession(sessionID)) return true
-    const root = await rootOf(sessionID)
-    if (isTsaSession(root)) return true
-    return byRoot.get(root)?.registered === true
-  }
+    /** Walks parentID to the root, learning each session's agent on the way. */
+    async function rootOf(sessionID: string): Promise<string> {
+      const hit = rootMemo.get(sessionID)
+      if (hit) return hit
+      let cur = sessionID
+      for (let i = 0; i < 12; i++) {
+        try {
+          const info: any = await ctx.session.get({ sessionID: cur })
+          recordAgent(cur, info?.agent)
+          if (!info?.parentID) break
+          cur = info.parentID
+        } catch {
+          break // unresolvable: treat the current id as the root
+        }
+      }
+      rootMemo.set(sessionID, cur)
+      return cur
+    }
 
-  const blocked = (what: string, why: string, fix: string) =>
-    new Error(
-      `[tsa-capabilities] ${what} is DISABLED for this TSA run.\n` +
-        `Reason: ${why}\n` +
-        `${fix}\n` +
-        `Do not retry this call. Record the limitation in the run's caveats and ` +
-        `continue with the evidence you can legitimately obtain.`,
-    )
+    async function capsFor(sessionID: string): Promise<{ root: string; caps: Caps }> {
+      const root = await rootOf(sessionID)
+      let caps = byRoot.get(root)
+      if (!caps) {
+        caps = { ...(envCaps ?? DEFAULTS) }
+        byRoot.set(root, caps)
+      }
+      return { root, caps }
+    }
 
-  return {
     /**
-     * Agent identification. `tool.execute.before` is not given the agent, so
-     * these two hooks are the only way to know whose tool call we are looking
-     * at. Both fire before the first tool call of a session; see the ordering
-     * transcript in this file's header.
+     * Should this plugin police this session at all?
+     *
+     *  1. the session's own agent is a TSA agent.
+     *  2. its root session is a TSA session.
+     *  3. capabilities were explicitly registered for its root.
+     *
+     * Otherwise: no. This plugin is installed globally and fail-closed, so an
+     * unscoped version would block `webfetch` in every project the user opens.
      */
-    "chat.message": async (input) => {
-      recordAgent(input.sessionID, input.agent)
-    },
-    "chat.params": async (input) => {
-      recordAgent(input.sessionID, input.agent)
-    },
+    async function governed(sessionID: string): Promise<boolean> {
+      const root = await rootOf(sessionID)
+      if (isTsaSession(sessionID)) return true
+      if (isTsaSession(root)) return true
+      return byRoot.get(root)?.registered === true
+    }
 
-    tool: {
-      tsa_capabilities: tool({
+    const blocked = (what: string, why: string, fix: string) =>
+      new Error(
+        `[tsa-capabilities] ${what} is DISABLED for this TSA run.\n` +
+          `Reason: ${why}\n` +
+          `${fix}\n` +
+          `Do not retry this call. Record the limitation in the run's caveats and ` +
+          `continue with the evidence you can legitimately obtain.`,
+      )
+
+    await ctx.tool.transform((editor: any) => {
+      editor.add({
+        name: "tsa_capabilities",
         description:
           "Record or read the capability set for this Censys TSA run. Only relevant to the " +
           "censys-tsa agents; ignore it in any other context. `censys-tsa` calls this once " +
           "with action='set' immediately after interviewing the user, before any Censys call. " +
           "Any agent may call it with action='get' to learn what it is permitted to do. " +
           "Capabilities are enforced by the plugin across all subagents; they are not advisory.",
-        args: {
-          action: tool.schema.enum(["set", "get"]).describe("'set' to record, 'get' to read"),
-          webfetch: tool.schema.boolean().optional().describe("allow fetching URLs (gates step 3b)"),
-          websearch: tool.schema.boolean().optional().describe("allow web search (gates step 3b)"),
-          endpointValidation: tool.schema.boolean().optional()
-            .describe("allow asking the user to run a request against a host they own (principle 7)"),
-          deepDive: tool.schema.enum(["always", "never", "after"]).optional()
-            .describe("'after' = ask once the baseline report is on screen; 'always' = pre-authorised; 'never' = skip"),
-          rateLimit: tool.schema.enum(["none", "fast", "standard"]).optional()
-            .describe(
-              "how fast Censys requests may be issued. NOT enforced here - after " +
-              "registering, run `tsa limits <profile>` so every subagent's calls " +
-              "pick it up. 'none' = no pacing (credits are still capped).",
-            ),
-          versionBreakdown: tool.schema.boolean().optional()
-            .describe(
-              "produce a per-version distribution table. Off by default; on when the target " +
-              "names a version or is a CVE. ADVISORY ONLY - see the plugin header.",
-            ),
-          writeReports: tool.schema.boolean().optional()
-            .describe("write reports/<slug>.spec.json and .md at the end"),
-          printSpec: tool.schema.boolean().optional()
-            .describe(
-              "also print the assembled spec as a fenced json block after the summary. " +
-              "Independent of writeReports - both can be true.",
-            ),
-          callBudget: tool.schema.number().optional()
-            .describe("ceiling on estimated Censys credits for this run; omit or 0 for uncapped"),
+        options: { codemode: false },
+        input: {
+          type: "object",
+          properties: {
+            action: { type: "string", enum: ACTIONS, description: "'set' to record, 'get' to read" },
+            webfetch: { type: "boolean", description: "allow fetching URLs (gates step 3b)" },
+            websearch: { type: "boolean", description: "allow web search (gates step 3b)" },
+            endpointValidation: {
+              type: "boolean",
+              description: "allow asking the user to run a request against a host they own (principle 7)",
+            },
+            deepDive: {
+              type: "string",
+              enum: DEEP_DIVES,
+              description: "'after' = ask once the baseline report is on screen; 'always' = pre-authorised; 'never' = skip",
+            },
+            rateLimit: {
+              type: "string",
+              enum: RATE_LIMITS,
+              description:
+                "how fast Censys requests may be issued. NOT enforced here - after " +
+                "registering, run `tsa limits <profile>` so every subagent's calls " +
+                "pick it up. 'none' = no pacing (credits are still capped).",
+            },
+            versionBreakdown: {
+              type: "boolean",
+              description:
+                "produce a per-version distribution table. Off by default; on when the target " +
+                "names a version or is a CVE. ADVISORY ONLY - see the plugin header.",
+            },
+            writeReports: { type: "boolean", description: "write reports/<slug>.spec.json and .md at the end" },
+            printSpec: {
+              type: "boolean",
+              description:
+                "also print the assembled spec as a fenced json block after the summary. " +
+                "Independent of writeReports - both can be true.",
+            },
+            callBudget: {
+              type: "number",
+              description: "ceiling on estimated Censys credits for this run; omit or 0 for uncapped",
+            },
+          },
+          required: ["action"],
+          additionalProperties: false,
         },
-        async execute(args, context) {
+        async execute(input: CapsArgs, context: any) {
           recordAgent(context.sessionID, context.agent)
           const { root, caps } = await capsFor(context.sessionID)
-          if (args.action === "get") {
-            return `Capabilities for this TSA run:\n${summarise(caps)}`
+          if (input.action === "get") {
+            return { content: `Capabilities for this TSA run:\n${summarise(caps)}` }
           }
-          if (args.webfetch !== undefined) caps.webfetch = args.webfetch
-          if (args.websearch !== undefined) caps.websearch = args.websearch
-          if (args.endpointValidation !== undefined) caps.endpointValidation = args.endpointValidation
-          if (args.deepDive !== undefined) caps.deepDive = args.deepDive
-          if (args.rateLimit !== undefined) caps.rateLimit = args.rateLimit
-          if (args.versionBreakdown !== undefined) caps.versionBreakdown = args.versionBreakdown
-          if (args.writeReports !== undefined) caps.writeReports = args.writeReports
-          if (args.printSpec !== undefined) caps.printSpec = args.printSpec
-          if (args.callBudget !== undefined) caps.callBudget = args.callBudget > 0 ? args.callBudget : null
+          if (input.webfetch !== undefined) caps.webfetch = input.webfetch
+          if (input.websearch !== undefined) caps.websearch = input.websearch
+          if (input.endpointValidation !== undefined) caps.endpointValidation = input.endpointValidation
+          if (input.deepDive !== undefined) caps.deepDive = input.deepDive
+          if (input.rateLimit !== undefined) caps.rateLimit = input.rateLimit
+          if (input.versionBreakdown !== undefined) caps.versionBreakdown = input.versionBreakdown
+          if (input.writeReports !== undefined) caps.writeReports = input.writeReports
+          if (input.printSpec !== undefined) caps.printSpec = input.printSpec
+          if (input.callBudget !== undefined) caps.callBudget = input.callBudget > 0 ? input.callBudget : null
           caps.source = `interview by ${context.agent}`
           caps.registered = true
           byRoot.set(root, caps)
-          return (
-            `Capabilities registered and now enforced for every subagent in this run:\n${summarise(caps)}\n\n` +
-            `NEXT: run \`tsa limits ${caps.rateLimit}\` in a shell now. Pacing lives in ` +
-            `the Python tools, not at the tool boundary, so it is the only capability ` +
-            `here this plugin cannot apply for you.`
-          )
+          return {
+            content:
+              `Capabilities registered and now enforced for every subagent in this run:\n${summarise(caps)}\n\n` +
+              `NEXT: run \`tsa limits ${caps.rateLimit}\` in a shell now. Pacing lives in ` +
+              `the Python tools, not at the tool boundary, so it is the only capability ` +
+              `here this plugin cannot apply for you.`,
+          }
         },
-      }),
-    },
+      })
+    })
 
     /**
      * Hard enforcement. Fires for every tool call in every session on the
-     * machine, including subagent child sessions - so the first thing it does is
-     * establish that this session is part of a TSA run at all. Throwing here
-     * blocks the call outright, regardless of what the agent's static
-     * permissions say.
+     * machine, so the first thing it does is establish that this session is
+     * part of a TSA run at all. Throwing blocks the call outright, regardless
+     * of what the agent's static permissions say.
      */
-    "tool.execute.before": async (input, output) => {
-      if (input.tool === "tsa_capabilities") return
-      if (!(await governed(input.sessionID))) return
-      const { caps } = await capsFor(input.sessionID)
+    await ctx.tool.hook("execute.before", async (event: any) => {
+      const sessionID: string | undefined = event.sessionID
+      if (!sessionID || event.tool === "tsa_capabilities") return
+      recordAgent(sessionID, event.agent)
+      if (!(await governed(sessionID))) return
+      const { caps } = await capsFor(sessionID)
+      const args = event.input ?? {}
 
-      if (input.tool === "webfetch" && !caps.webfetch) {
+      if (event.tool === "webfetch" && !caps.webfetch) {
         throw blocked(
           "webfetch",
           "the user did not authorise web research for this run (step 3b is gated).",
           "Skip step 3b and any release-artifact research, and rely on Censys evidence only.",
         )
       }
-      if (input.tool === "websearch" && !caps.websearch) {
+      if (event.tool === "websearch" && !caps.websearch) {
         throw blocked(
           "websearch",
           "the user did not authorise web research for this run (step 3b is gated).",
           "Skip step 3b and any release-artifact research, and rely on Censys evidence only.",
         )
       }
-      if (input.tool === "question" && caps.registered && !caps.endpointValidation) {
-        // Gated ONLY after capabilities have been registered. The startup
-        // interview necessarily runs before registration and necessarily talks
-        // about endpoint validation - gating it there blocked the very question
-        // that configures this flag, which is exactly what happened in practice.
-        //
-        // The pattern matches a concrete probe COMMAND, not prose about the
-        // topic. An earlier version matched the phrase "user-operated endpoint"
-        // and so blocked the interview's own question header. Note the plugin
-        // sees JSON.stringify of the whole payload - headers, option labels and
-        // descriptions included - so anything that merely discusses the feature
-        // will be in scope. Match tools, not talk.
-        //
-        // This is only a backstop. censys-fingerprint is already instructed not
-        // to ask when the capability is off, and the failure it guards against
-        // is mild: a question the user can simply decline.
-        const text = JSON.stringify(output?.args ?? {}).toLowerCase()
+      if (event.tool === "question" && caps.registered && !caps.endpointValidation) {
+        // Gated only after registration: the startup interview itself talks
+        // about endpoint validation. Match a concrete probe command, not prose.
+        const text = JSON.stringify(args).toLowerCase()
         if (/\bcurl\s+-|\bcurl\s+http|\bwget\s|--include\b|-i\s+https?:\/\//.test(text)) {
           throw blocked(
             "user-operated endpoint validation",
@@ -498,41 +485,24 @@ export const TsaCapabilities: Plugin = async ({ client }) => {
           )
         }
       }
-      if (input.tool === "bash") {
-        const cost = censysCost(String(output?.args?.command ?? ""))
-        if (cost > 0 && caps.callBudget !== null) {
-          if (caps.callsUsed + cost > caps.callBudget) {
-            throw blocked(
-              "this Censys call",
-              `it would exceed the run's budget (${caps.callsUsed}/${caps.callBudget} estimated credits already used; ` +
-                `this call is estimated at ${cost}).`,
-              "Stop querying. Report what you have, and state in the caveats that the budget was exhausted.",
-            )
-          }
-          caps.callsUsed += cost
-        } else if (cost > 0) {
-          caps.callsUsed += cost
+      if (event.tool === "bash" || event.tool === "shell") {
+        const cost = censysCost(String(args.command ?? ""))
+        if (cost > 0 && caps.callBudget !== null && caps.callsUsed + cost > caps.callBudget) {
+          throw blocked(
+            "this Censys call",
+            `it would exceed the run's budget (${caps.callsUsed}/${caps.callBudget} estimated credits already used; ` +
+              `this call is estimated at ${cost}).`,
+            "Stop querying. Report what you have, and state in the caveats that the budget was exhausted.",
+          )
         }
+        caps.callsUsed += cost
       }
-    },
+    })
 
-    // NOTE: there is deliberately no "permission.ask" hook.
-    //
-    // The obvious design is to leave webfetch/websearch as "ask" in each agent's
-    // frontmatter and have a permission.ask hook resolve them at runtime. That
-    // does not work: an "ask" permission inside a SUBAGENT hangs forever under
-    // `opencode run`, because --auto does not reach subagent sessions and there
-    // is no UI to prompt in. Measured, not guessed - with "ask" the subagent
-    // never returns; with "allow" it completes immediately.
-    //
-    // So every agent that may touch the network is "allow" statically, and
-    // tool.execute.before above is the sole gate. It fires for every tool call
-    // in every session regardless of permission config, so enforcement is
-    // identical interactive and unattended, and nothing is ever prompted twice.
-    //
-    // Consequence worth knowing: if this plugin fails to load, nothing is
-    // enforced. That is why the orchestrators call `tsa_capabilities` as their
-    // first action - if the tool is missing the run fails loudly at step -1
-    // rather than silently proceeding with the network wide open.
-  }
-}
+    // No permission hook on purpose: an "ask" inside a subagent hangs under
+    // `opencode run`, so network tools are "allow" statically and the
+    // execute.before hook above is the sole gate. If this plugin fails to load,
+    // nothing is enforced - which is why the orchestrators call
+    // `tsa_capabilities` first and fail loudly when it is missing.
+  },
+})

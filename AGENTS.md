@@ -140,16 +140,14 @@ agents, prompts, references and plugin in one step. It edits no `opencode.json`:
 verified against opencode 1.18.14, the config directory is globbed for
 `{plugin,plugins}/*.{ts,js}` with symlinks followed.
 
-The sharp edge is plugin module resolution. `tsa-capabilities.ts` imports
-`@opencode-ai/plugin`, which opencode installs into its own config directory -
-but resolution starts from the plugin's **real** path, not the symlink. Measured:
-
-- real path inside `~/.config/opencode` → resolves, plugin loads
-- real path outside it → **silently loads as nothing, and enforces nothing**
-
-So `install.sh` bridges the gap with a `node_modules` symlink at the kit root
-when the kit lives elsewhere, and `tsa doctor` checks the resolution chain
-explicitly. If you touch the plugin's imports, re-read that part of `install.sh`.
+The sharp edge is the plugin API. opencode 2.x only loads a plugin whose
+default export is `Plugin.define({ id, setup })` from `@opencode/plugin`
+(provided by the opencode runtime, nothing to install). The old V1 shape - a
+named export returning a hooks object - is rejected with "Plugin must export a
+default definition", and the plugin then **loads as nothing and enforces
+nothing**. `tsa doctor` reads opencode's log for that failure. A running
+opencode service keeps the version it loaded: after changing the plugin, run
+`opencode service restart`.
 
 ## Capabilities
 
@@ -178,11 +176,11 @@ tool to a subagent at invocation time. The plugin supplies that missing runtime
 layer, keying capabilities by root session and resolving each subagent's child
 session back to it via `Session.parentID`.
 
-**It is installed globally, so it must stay out of the way.** `tool.execute.before`
+**It is installed globally, so it must stay out of the way.** The `execute.before` tool hook
 fires for every tool call in every session on the machine, and the defaults are
 fail-closed - enforcing unconditionally would block `webfetch` in every unrelated
-project the user opens. The hook is not told which agent it belongs to, so the
-plugin learns that from `chat.message`/`chat.params` (which are) and only polices
+project the user opens. The plugin reads each session's agent from the
+session record (`ctx.session.get`) while walking to the root, and only polices
 sessions whose agent is one of the five. Everything else returns immediately. If
 you change the agent set, change `TSA_AGENTS` in the plugin; a test checks they
 match.
