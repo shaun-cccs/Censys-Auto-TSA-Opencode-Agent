@@ -92,11 +92,10 @@ reading this kit's own documentation needs no path. HTML comments are exempt -
 they address whoever edits the file, not the model.
 
 **The capability plugin must leave other agents alone.** It is installed
-globally, its `tool.execute.before` hook fires for every tool call in every
+globally, its `execute.before` tool hook fires for every tool call in every
 session on the machine, and its defaults are fail-closed - so an unscoped
-version blocks `webfetch` in every unrelated project the user opens. The hook is
-not told which agent it belongs to, so the plugin learns that from
-`chat.message`/`chat.params`. `test_portability.PluginScope` checks the gate is
+version blocks `webfetch` in every unrelated project the user opens. The plugin reads
+each session's agent from the session record. `test_portability.PluginScope` checks the gate is
 in place and that `TSA_AGENTS` matches the agents on disk; the live suite proves
 a non-TSA agent is unaffected. **That live test is the most important one here.**
 

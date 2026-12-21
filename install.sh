@@ -209,21 +209,15 @@ real_path_of() {
     printf '%s/%s\n' "$(CDPATH= cd -- "$(dirname -- "$_p")" && pwd -P)" "$(basename -- "$_p")"
 }
 
-# Walk up from a plugin file looking for the package it imports.
-#
-# Deliberately starts from the plugin's REAL path, not from the symlink in the
-# config directory: that is where module resolution starts, and checking the
-# link's own directory would happily "pass" the exact case this exists to catch.
-plugin_import_resolves() {
-    _dir=$(dirname -- "$(real_path_of "$1")")
-    _dir=$(CDPATH= cd -- "$_dir" && pwd -P)
-    while [ -n "$_dir" ] && [ "$_dir" != / ]; do
-        if [ -d "$_dir/node_modules/@opencode-ai/plugin" ]; then
-            return 0
-        fi
-        _dir=$(dirname -- "$_dir")
-    done
-    [ -d "/node_modules/@opencode-ai/plugin" ]
+# Did opencode's last attempt to load the plugin fail? opencode 2.x imports
+# `@opencode/plugin` from its own runtime, so resolution cannot be checked on
+# disk; the server log is the only record of a rejected plugin (it then loads
+# as nothing and enforces nothing).
+OPENCODE_LOG="${XDG_DATA_HOME:-$HOME/.local/share}/opencode/log/opencode.log"
+plugin_load_failed() {
+    [ -f "$OPENCODE_LOG" ] || return 1
+    grep 'tsa-capabilities.ts' "$OPENCODE_LOG" | grep -E 'loading plugin|failed to load plugin' \
+        | tail -1 | grep -q 'failed to load plugin'
 }
 
 agent_names() {
@@ -297,12 +291,12 @@ doctor() {
         else
             warn "$plugin_dst exists but is not ours"
         fi
-        if plugin_import_resolves "$plugin_dst"; then
-            ok "plugin can resolve @opencode-ai/plugin"
+        if plugin_load_failed; then
+            bad "opencode's last load of the plugin FAILED, so capabilities are
+        NOT enforced. See: grep tsa-capabilities $OPENCODE_LOG
+        After fixing, run: opencode service restart"
         else
-            bad "the plugin cannot resolve @opencode-ai/plugin from its real path,
-        so opencode will silently NOT load it and capabilities will NOT be
-        enforced. Re-run: $KIT/install.sh   (or install.sh --copy)"
+            ok "plugin loaded (no load failure in opencode's log)"
         fi
     else
         bad "missing $plugin_dst - capabilities would not be enforced"
@@ -339,7 +333,13 @@ doctor() {
 
     printf '\nagent discovery\n'
     if command -v opencode >/dev/null 2>&1; then
-        listing=$(cd / && opencode agent list 2>/dev/null || true)
+        #  opencode v1 has `agent list` ("name (mode)" lines); v2 dropped it for
+        #  `debug agents` (JSON). Normalise both to "name " lines.
+        listing=$(cd / && opencode agent list 2>/dev/null | grep -E '^[a-z0-9_-]+ \(' || true)
+        if [ -z "$listing" ]; then
+            listing=$(cd / && opencode debug agents 2>/dev/null \
+                | python3 -c 'import json, sys; [print(a["id"], "") for a in json.load(sys.stdin)]' 2>/dev/null || true)
+        fi
         for agent in censys-tsa censys-tsa-auto censys-fingerprint censys-deepdive censys-report; do
             if printf '%s' "$listing" | grep -q "^$agent "; then
                 ok "$agent"
@@ -435,7 +435,7 @@ EOF
     # config dir for the plugin we just linked. Cheap, no model call.
     if [ "$DRY_RUN" = no ] && command -v opencode >/dev/null 2>&1; then
         printf '\nwarming opencode (installs the plugin runtime dependency)\n'
-        (cd / && opencode agent list >/dev/null 2>&1) || true
+        (cd / && { opencode agent list; opencode debug agents; } >/dev/null 2>&1) || true
         ok "done"
     fi
 

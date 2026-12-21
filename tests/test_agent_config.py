@@ -320,7 +320,8 @@ class Plugin(unittest.TestCase):
         self.source = PLUGIN_TS.read_text()
 
     def test_enforcement_hook_exists(self):
-        self.assertIn('"tool.execute.before"', self.source)
+        self.assertIn('ctx.tool.hook("execute.before"', self.source)
+        self.assertIn("export default Plugin.define(", self.source)
 
     def test_permission_ask_hook_is_absent(self):
         """It can never fire with `allow` everywhere; keeping it would mislead."""
@@ -340,7 +341,7 @@ class Plugin(unittest.TestCase):
             with self.subTest(tool=tool):
                 self.assertRegex(
                     self.source,
-                    rf'input\.tool === "{tool}" && !caps\.{tool}',
+                    rf'event\.tool === "{tool}" && !caps\.{tool}',
                     f"{tool} is no longer gated",
                 )
 
@@ -519,7 +520,7 @@ class InterviewIsNotSelfBlocking(unittest.TestCase):
     def test_the_question_gate_requires_registration(self):
         self.assertRegex(
             self.source,
-            r'input\.tool === "question" && caps\.registered',
+            r'event\.tool === "question" && caps\.registered',
             "the question gate must be inert before capabilities are registered, "
             "or it blocks the interview that sets them",
         )
